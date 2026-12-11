@@ -815,8 +815,11 @@ async function saveInboundMessage({ mailbox, externalId, fromAddr, toAddr, subje
 async function ensureMailbox(toAddr, env) {
   let mailbox = await getMailboxByAddress(toAddr, env);
   if (!mailbox) {
+    // 并发入站同一新地址时,先查后插会双双 miss 再双 INSERT,
+    // 后者撞 UNIQUE(address) → 500。ON CONFLICT DO NOTHING 使输者
+    // 静默让位,随后回读拿到赢者建的行,两封信都正常入库。
     await env.DB.prepare(
-      'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?)' 
+      'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(address) DO NOTHING'
     ).bind(toAddr, randomToken(40), null, new Date().toISOString(), new Date(Date.now() + 10 * 60 * 1000).toISOString(), 5).run();
     mailbox = await getMailboxByAddress(toAddr, env);
   }
