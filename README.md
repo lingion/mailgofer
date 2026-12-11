@@ -171,13 +171,14 @@ All endpoints require authentication via one of:
 - `x-api-key: <API_TOKEN>`
 - `?api_key=<API_TOKEN>`
 
-One exception: `GET /health` (plain-text `OK`, no auth).
+Two exceptions: `GET /health` (plain-text `OK`, no auth) and `GET /` / `/index.html` (the static send page — it contains no data or credentials; the actual gate is `/api/send`, and the page asks for your API token in a password input).
 
 `POST /api/inbound` additionally accepts a **mailbox token** (the `token` returned at mailbox creation) in any of the three channels — but only when the payload's `to` matches that mailbox's own address. A mailbox token cannot write to other addresses and cannot access any management endpoint. Anonymous inbound writes are rejected with 401.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Health check. Returns plain text `OK` (content-type text/plain, not JSON), no auth |
+| GET | `/` or `/index.html` | Static send page (HTML), no auth; asks for your API token in a password input |
 | POST | `/api/generate-email` | Create a new mailbox record. Same handler as `POST /api/mailboxes` |
 | POST | `/api/send` | Send via Resend (requires `RESEND_API_KEY`, 500 if unset; `from` domain must equal `ROOT_MAIL_DOMAIN` or a subdomain, else 400 `from_domain_not_allowed`) |
 | GET | `/api/mailboxes` | List all mailboxes |

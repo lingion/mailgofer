@@ -172,13 +172,14 @@ curl 'https://<your-worker>.<your-subdomain>.workers.dev/api/emails?email=task_d
 - `x-api-key: <API_TOKEN>`
 - `?api_key=<API_TOKEN>`
 
-一个例外：`GET /health`（纯文本 `OK`，免鉴权）。
+两个例外：`GET /health`（纯文本 `OK`，免鉴权）和 `GET /` / `/index.html`（静态发件页——页面不含数据与凭据，真正的闸门在 `/api/send`，页面通过密码输入框向你要 API token）。
 
 `POST /api/inbound` 额外接受**邮箱 token**（创建邮箱时返回的 `token`），三通道任意——但仅当 payload 的 `to` 等于该邮箱自身地址。邮箱 token 不能写入其他地址，也不能访问任何管理端点。匿名 inbound 写入返回 401。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/health` | 健康检查。返回纯文本 `OK`（content-type text/plain，非 JSON），免鉴权 |
+| GET | `/` 或 `/index.html` | 静态发件页（HTML），免鉴权；通过密码输入框向你要 API token |
 | POST | `/api/generate-email` | 创建 mailbox 记录。与 `POST /api/mailboxes` 同一 handler |
 | POST | `/api/send` | 通过 Resend 发件（需 `RESEND_API_KEY`，未配置返回 500；`from` 域必须等于 `ROOT_MAIL_DOMAIN` 或其子域，否则 400 `from_domain_not_allowed`） |
 | GET | `/api/mailboxes` | 列出所有 mailbox |
