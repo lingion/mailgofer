@@ -70,4 +70,16 @@ t('concurrent inbound to same NEW address must not 500 on UNIQUE(address) [BUG R
   assert.equal(msgCount(db, row.id), 3, 'all three messages stored');
 });
 
+t('concurrent same-name re-create must not 500 on UNIQUE(address) [BUG REPRO]', async () => {
+  const req = () => call(env, 'POST', '/api/mailboxes', { name: 'racecreate1', ttl_hours: 1 });
+  const results = await Promise.all([req(), req(), req()]);
+  const statuses = results.map((r) => r.status);
+  const bad = results.find((r) => ![200, 201].includes(r.status));
+  assert.ok(!bad, `concurrent creates got ${JSON.stringify(statuses)}: ${String(bad?.text || '').slice(0, 300)}`);
+  const rows = db.raw().prepare("SELECT COUNT(*) AS n FROM mailboxes WHERE address = 'racecreate1@mail.qdp.qzz.io'").get();
+  assert.equal(rows.n, 1, 'exactly one mailbox row');
+  const tokens = new Set(results.map((r) => r.json.data.token));
+  assert.equal(tokens.size, 1, 'all responses must agree on one token');
+});
+
 await run(cases);

@@ -659,9 +659,16 @@ async function createMailbox(req, env) {
 
   const token = randomToken(40);
   const createdAt = new Date().toISOString();
-  await env.DB.prepare(
-    'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?)'
+  // 并发同名创建: 双方都查到 existing 为空再双 INSERT,后者撞 UNIQUE(address) → 500。
+  // DO NOTHING 让位后按"本次请求约束权威"重写赢者建的行,语义与活跃同名重建一致。
+  const inserted = await env.DB.prepare(
+    'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(address) DO NOTHING'
   ).bind(address, token, label || null, createdAt, expiresAt || null, maxMessages).run();
+  if (Number(inserted?.meta?.changes || 0) === 0) {
+    await env.DB.prepare(
+      'UPDATE mailboxes SET expires_at = ?, max_messages = ?, created_at = ?, active = 1 WHERE address = ?'
+    ).bind(expiresAt, maxMessages, createdAt, address).run();
+  }
 
   const mailbox = await env.DB.prepare(
     'SELECT id, address, token, label, created_at, expires_at, active, max_messages FROM mailboxes WHERE address = ? LIMIT 1'
