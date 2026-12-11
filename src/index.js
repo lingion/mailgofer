@@ -50,7 +50,10 @@ async function extractMimeBodies(rawEmail) {
       const boundary = '--' + boundaryMatch[1];
       const parts = body.split(boundary);
       for (const part of parts) {
-        if (part.includes('--')) continue; // closing marker
+        // 闭合段判定: 定界符后紧跟 "--"(即 --boundary-- 的尾段)。
+        // 旧实现 part.includes('--') 会误杀任何正文含 "--" 的部分
+        // (RFC 3676 签名分隔符 "-- " 极常见),导致整段正文丢失。
+        if (/^--/.test(part.replace(/^\r?\n/, ''))) continue;
         const psep = part.includes('\r\n\r\n') ? '\r\n\r\n' : '\n\n';
         const pIdx = part.indexOf(psep);
         if (pIdx < 0) continue;
