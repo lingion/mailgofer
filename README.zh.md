@@ -172,7 +172,9 @@ curl 'https://<your-worker>.<your-subdomain>.workers.dev/api/emails?email=task_d
 - `x-api-key: <API_TOKEN>`
 - `?api_key=<API_TOKEN>`
 
-两个例外：`GET /health`（纯文本 `OK`，免鉴权）和 `POST /api/inbound`（当前在鉴权之前命中，见下表）。
+一个例外：`GET /health`（纯文本 `OK`，免鉴权）。
+
+`POST /api/inbound` 额外接受**邮箱 token**（创建邮箱时返回的 `token`），三通道任意——但仅当 payload 的 `to` 等于该邮箱自身地址。邮箱 token 不能写入其他地址，也不能访问任何管理端点。匿名 inbound 写入返回 401。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -180,14 +182,17 @@ curl 'https://<your-worker>.<your-subdomain>.workers.dev/api/emails?email=task_d
 | POST | `/api/generate-email` | 创建 mailbox 记录。与 `POST /api/mailboxes` 同一 handler |
 | POST | `/api/send` | 通过 Resend 发件（需 `RESEND_API_KEY`，未配置返回 500；`from` 域必须等于 `ROOT_MAIL_DOMAIN` 或其子域，否则 400 `from_domain_not_allowed`） |
 | GET | `/api/mailboxes` | 列出所有 mailbox |
+| GET | `/api/mailboxes/:id` | 按数字 id 或完整地址读取单个 mailbox（不存在返回 404 `mailbox_not_found`） |
+| DELETE | `/api/mailboxes/:id` | 删除 mailbox 并清空其全部邮件 |
 | GET | `/api/mailboxes/:id/messages` | 列出 mailbox 下的邮件 |
 | GET | `/api/mailboxes/:id/messages/:msg_id` | 读取单封邮件 |
+| POST | `/api/mailboxes/:id/refresh` | 清空全部邮件、重新激活、重置 TTL（缺省约束沿用旧值） |
 | GET | `/api/emails?email=...` | 按地址列出邮件 |
 | GET | `/api/email/:id` | 按 id 读取单封 |
 | DELETE | `/api/email/:id` | 删除单封 |
 | DELETE | `/api/emails/clear?email=...` | 清空某地址下的所有邮件 |
 | GET | `/api/stats` | mailbox 与邮件计数 |
-| POST | `/api/inbound` | Webhook——将邮件存入 D1。注意：当前实现在鉴权之前命中（无 token 也可写入任意地址并自动建箱），不要对外公开 worker URL |
+| POST | `/api/inbound` | Webhook——将邮件存入 D1。需要 `API_TOKEN` 或目标邮箱自身的 token（见上方鉴权说明）；匿名写入返回 401 |
 
 ### POST /api/inbound
 
@@ -215,7 +220,7 @@ curl -X POST https://<your-worker>.<your-subdomain>.workers.dev/api/inbound \
 | `html` | `html_body` | HTML 正文。 |
 | `id` | `external_id` | 可选的外部消息 id，用于关联。 |
 
-若 `to` 在 D1 中无对应 mailbox，worker 会创建一个。因此 webhook 接受发往任意地址的邮件，无论该地址是否事先注册。
+若 `to` 在 D1 中无对应 mailbox，worker 会创建一个（默认：10 分钟 TTL、5 封收件上限）。该自动建箱路径要求管理 `API_TOKEN`；邮箱 token 只对已存在的自身地址有效。
 
 ### POST /api/generate-email
 
@@ -233,9 +238,13 @@ curl -X POST https://<your-worker>.<your-subdomain>.workers.dev/api/generate-ema
 | `subdomain` | 可选。生成 `subdomain.<根域>`。 |
 | `domain` / `email_domain` | 可选。必须是根域或其子域；否则 400 `domain_not_allowed`。 |
 | `label` | 可选的自由标签。 |
-| `ttl_hours` | 可选的有效期（小时），大于 0 时优先。 |
-| `ttl_minutes` | 可选的有效期（分钟）；`ttl_hours` 未给时生效，默认 5，最小 1。 |
-| `max_messages` | 可选的收件上限，默认 5；到上限后自动清空并停用。 |
+| `ttl_hours` | 有效期（小时），优先于 `ttl_minutes`。须为有限正数；总时长上限 100 年，违规 400 `invalid_ttl`。 |
+| `ttl_minutes` | 有效期（分钟）；`ttl_hours` 未给时生效。校验规则同 `ttl_hours`。 |
+| `max_messages` | 收件上限；到上限后自动清空并停用。`<= 0` 或缺省表示无限收信（永不自动清空）。 |
+
+**约束规则**：`ttl_hours` / `ttl_minutes` / `max_messages` 至少一项 > 0，否则 400 `constraint_required`。没有隐式默认值。只给 TTL 则不按封数清空；只给 `max_messages` 则永不过期。
+
+**同名重建**：同名活跃邮箱已存在时，本次请求的约束绝对权威——`expires_at` 与 `max_messages` 按本次请求重写（缺 TTL 即永不过期，缺上限即无限收信），`created_at` 重置为当前时间，token 与既有邮件保留。已过期或已停用的邮箱则清空重建（201）。
 
 `POST /api/generate-email` 与 `POST /api/mailboxes` 同一 handler，响应一致：`{ success, data: { id, mailbox_id, email, address, domain, subdomain, token, label, created_at, expires_at, active, max_messages }, usage }`。
 
@@ -327,7 +336,7 @@ curl -X POST https://send.<你的域名>/api/send \
   }'
 ```
 
-`from` 必须引用 D1 中已存在的 mailbox。域名需具备合法的 SPF/DKIM 记录以保证送达率。
+`from` 只须位于允许的根域（或其子域）之下，不要求是已注册的 mailbox——留空则自动生成临时地址。域名需具备合法的 SPF/DKIM 记录以保证送达率。
 
 ---
 
