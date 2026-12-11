@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_mailbox_id ON messages(mailbox_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received_at ON messages(received_at);
+-- /api/emails?email=... 与 /api/emails/clear 按 to_addr 过滤;
+-- usage 的当日计数按 received_at 范围扫描(替代 date() 全表扫)。
+CREATE INDEX IF NOT EXISTS idx_messages_to_addr ON messages(to_addr);
 
 CREATE TABLE IF NOT EXISTS sent_messages (
   -- 此表 INSERT 显式提供字符串 id(sent_xxx),保持 TEXT 主键。

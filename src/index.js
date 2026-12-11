@@ -381,12 +381,18 @@ function normalizeMessage(row) {
 }
 
 async function getUsage(env) {
+  // 当日计数用 received_at >= 今日 UTC 零点的范围扫描:
+  // received_at 全部为 toISOString() 的 UTC ISO 串,字典序即时间序,
+  // 可走 idx_messages_received_at;旧 date(received_at)=date('now')
+  // 对每行调用函数,弃用索引全表扫,且每个 API 响应(含 401)都要付一次。
+  const todayStart = new Date();
+  todayStart.setUTCHours(0, 0, 0, 0);
   const row = await env.DB.prepare(`
     SELECT
       (SELECT COUNT(*) FROM messages) AS total_messages,
-      (SELECT COUNT(*) FROM messages WHERE date(received_at) = date('now')) AS used_today,
+      (SELECT COUNT(*) FROM messages WHERE received_at >= ?) AS used_today,
       (SELECT COUNT(*) FROM mailboxes WHERE active = 1) AS active_mailboxes
-  `).first();
+  `).bind(todayStart.toISOString()).first();
 
   const usedToday = Number(row?.used_today || 0);
   return {
