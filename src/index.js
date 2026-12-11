@@ -881,6 +881,13 @@ export default {
       const mailboxMsgMatch = path.match(/^\/api\/mailboxes\/([^/]+)\/messages\/([^/]+)$/);
       if (req.method === 'GET' && mailboxMsgMatch) return await getMessageByMailbox(mailboxMsgMatch[1], mailboxMsgMatch[2], env);
 
+      // 单箱详情/删除: 处理函数早已实现,此前一直未挂路由(永远 404 not_found)。
+      const mailboxMatch = path.match(/^\/api\/mailboxes\/([^/]+)$/);
+      if (mailboxMatch) {
+        if (req.method === 'GET') return await getMailbox(mailboxMatch[1], env);
+        if (req.method === 'DELETE') return await deleteMailbox(mailboxMatch[1], env);
+      }
+
       if (req.method === 'GET' && path === '/api/emails') return await listEmailsByAddress(req, env);
       if (req.method === 'DELETE' && path === '/api/emails/clear') return await clearEmailsByAddress(req, env);
 
