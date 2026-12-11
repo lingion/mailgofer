@@ -205,6 +205,9 @@ textarea { resize: vertical; min-height: 120px; font-family: inherit; }
 </div>
 <div class="container">
   <div class="card">
+    <label>API Token(仅存于本页面内存,随请求头发送)</label>
+    <input type="password" id="apiKey" placeholder="你的 API_TOKEN" autocomplete="off">
+
     <label>收件人</label>
     <input type="email" id="to" placeholder="someone@example.com" required>
 
@@ -241,11 +244,12 @@ async function doSend() {
   const body = document.getElementById('body').value.trim();
   const fromPrefix = document.getElementById('fromPrefix').value.trim();
   const fromDomain = document.getElementById('fromDomain').value.trim();
+  const apiKey = document.getElementById('apiKey').value.trim();
 
-  if (!to || !subject || !body) {
+  if (!apiKey || !to || !subject || !body) {
     resultDiv.className = 'result error';
     resultDiv.style.display = 'block';
-    resultDiv.innerHTML = '请填写收件人、主题和正文';
+    resultDiv.innerHTML = '请填写 API Token、收件人、主题和正文';
     return;
   }
 
@@ -263,7 +267,7 @@ async function doSend() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': '<YOUR_API_TOKEN_HERE>'
+        'x-api-key': apiKey
       },
       body: JSON.stringify(payload)
     });
@@ -933,6 +937,9 @@ export default {
       const path = url.pathname;
 
       if (path === '/health') return new Response('OK');
+      // 静态发件页免鉴权: 页面本身不含任何数据与凭据,真正的闸门在 /api/send。
+      // 此前页面在 auth 之后,浏览器直接打开永远 401,前端形同虚设。
+      if (req.method === 'GET' && (path === '/' || path === '/index.html')) return renderSendPage(env);
       if (req.method === 'POST' && path === '/api/inbound') return await inbound(req, env);
       if (!auth(req, env)) return await apiResponse(env, null, false, 'unauthorized', 401);
 
@@ -966,9 +973,6 @@ export default {
 
       if (req.method === 'GET' && (path === '/api/stats' || path.startsWith('/api/statistics'))) return await getStats(env);
       if (req.method === 'POST' && path === '/api/send') return await handleSend(req, env);
-
-      // Frontend
-      if (path === '/' || path === '/index.html') return renderSendPage(env);
 
       return await apiResponse(env, null, false, 'not_found', 404);
     } catch (e) {
