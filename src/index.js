@@ -323,6 +323,33 @@ function auth(req, env) {
   );
 }
 
+// 提取请求携带的候选凭据(去掉 Bearer 前缀),空值剔除。
+function presentedTokens(req) {
+  const url = new URL(req.url);
+  return [
+    req.headers.get('authorization') || '',
+    req.headers.get('x-api-key') || '',
+    url.searchParams.get('api_key') || ''
+  ]
+    .map((v) => (v.startsWith('Bearer ') ? v.slice(7) : v))
+    .filter(Boolean);
+}
+
+// /api/inbound 鉴权: 管理 API_TOKEN 全通;邮箱 token 只允许写入自己的地址。
+// 邮箱 token 不参与任何管理端点(auth() 仍只认 API_TOKEN),两级凭据严格隔离。
+async function inboundAuth(req, payload, env) {
+  const envToken = String(env.API_TOKEN || '');
+  if (!envToken) return false;
+  const presented = presentedTokens(req);
+  if (presented.includes(envToken)) return true;
+
+  const toAddr = pickRecipient(payload.to || payload.to_addr || payload.recipient);
+  if (!toAddr) return false;
+  const mailbox = await getMailboxByAddress(toAddr, env);
+  if (!mailbox?.token) return false;
+  return presented.includes(String(mailbox.token));
+}
+
 function isValidMailboxName(name) {
   return /^[a-z0-9_-]{6,40}$/.test(name || '');
 }
@@ -809,6 +836,9 @@ async function inbound(req, env) {
   if (!body) return apiResponse(env, null, false, 'invalid_json', 400);
 
   const payload = (body && typeof body.data === 'object' && body.data) ? body.data : body;
+  if (!(await inboundAuth(req, payload, env))) {
+    return apiResponse(env, null, false, 'unauthorized', 401);
+  }
   const result = await handleInboundPayload(payload, JSON.stringify(body), env);
   if (!result.ok) return apiResponse(env, null, false, result.error, result.status);
   return apiResponse(env, result.data);
