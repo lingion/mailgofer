@@ -546,8 +546,33 @@ async function deleteMailbox(identifier, env) {
   return apiResponse(env, { deleted: true, mailbox: decorateMailbox(mailbox) });
 }
 
+// TTL 上限 100 年: 防 Number 溢出使 Date 超界(toISOString RangeError → 500)。
+const MAX_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
+
+// ttl_hours 优先、其次 ttl_minutes;返回 {hasTtl, ttlMs} 或抛 invalid_ttl。
+// 提供了 ttl 字段但不是有限正数(如 'abc'/NaN/Infinity)→ invalid_ttl,不再静默当 0。
+function resolveTtl(body) {
+  const hasHoursField = body.ttl_hours !== undefined && body.ttl_hours !== null && body.ttl_hours !== '';
+  const hasMinutesField = body.ttl_minutes !== undefined && body.ttl_minutes !== null && body.ttl_minutes !== '';
+  if (!hasHoursField && !hasMinutesField) return { hasTtl: false, ttlMs: 0 };
+  const hours = hasHoursField ? Number(body.ttl_hours) : 0;
+  const minutes = hasMinutesField ? Number(body.ttl_minutes) : 0;
+  if (hasHoursField && (!Number.isFinite(hours) || hours <= 0)) throw new Error('invalid_ttl');
+  if (hasMinutesField && (!Number.isFinite(minutes) || minutes <= 0)) throw new Error('invalid_ttl');
+  const ttlMs = hours > 0 ? hours * 3600 * 1000 : minutes * 60 * 1000;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('invalid_ttl');
+  return { hasTtl: true, ttlMs };
+}
+
 async function createMailbox(req, env) {
-  const body = await req.json().catch(() => ({}));
+  const rawText = await req.text();
+  let body = {};
+  if (rawText.trim()) {
+    try { body = JSON.parse(rawText); } catch { return apiResponse(env, null, false, 'invalid_json', 400); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return apiResponse(env, null, false, 'invalid_json', 400);
+    }
+  }
   const label = body.label || null;
 
   let built;
@@ -570,17 +595,16 @@ async function createMailbox(req, env) {
   const { mailboxName, address, domain, subdomain } = built;
   // 约束语义: ttl(小时优先)与 max_messages 二选一,都缺省 → 400 constraint_required。
   // ttl<=0/缺省 → expires_at=null(永不过期);max_messages<=0/缺省 → 0(无限收信,收满不清空)。
-  const ttlMinutes = Number(body.ttl_minutes || 0);
-  const ttlHours = Number(body.ttl_hours || 0);
-  const hasTtl = ttlHours > 0 || ttlMinutes > 0;
+  let ttl;
+  try { ttl = resolveTtl(body); } catch {
+    return apiResponse(env, { rule: 'ttl 须为有限正数且不超过 100 年' }, false, 'invalid_ttl', 400);
+  }
+  const hasTtl = ttl.hasTtl;
   const hasMax = Number(body.max_messages || 0) > 0;
   if (!hasTtl && !hasMax) {
     return apiResponse(env, { rule: 'ttl_hours / ttl_minutes / max_messages 至少一项 > 0' }, false, 'constraint_required', 400);
   }
-  const effectiveTtlMs = ttlHours > 0
-    ? ttlHours * 3600 * 1000
-    : Math.max(1, ttlMinutes) * 60 * 1000;
-  const expiresAt = hasTtl ? new Date(Date.now() + effectiveTtlMs).toISOString() : null;
+  const expiresAt = hasTtl ? new Date(Date.now() + ttl.ttlMs).toISOString() : null;
   const maxMessages = hasMax ? Number(body.max_messages) : 0;
 
   const existing = await getMailboxByAddress(address, env);
@@ -684,14 +708,15 @@ async function refreshMailbox(req, identifier, env) {
   if (!mailbox) return apiResponse(env, null, false, 'mailbox_not_found', 404);
 
   const body = await req.json().catch(() => ({}));
-  const ttlHours = Number(body.ttl_hours || 0);
-  const ttlMinutes = Number(body.ttl_minutes || 0);
+  let ttl;
+  try { ttl = resolveTtl(body); } catch {
+    return apiResponse(env, { rule: 'ttl 须为有限正数且不超过 100 年' }, false, 'invalid_ttl', 400);
+  }
   // 缺省沿用旧值: max_messages 未传/<=0 → 保留 mailbox 现值,不落 0
   const maxMessages = Number(body.max_messages || 0) > 0 ? Number(body.max_messages) : Number(mailbox.max_messages || 0);
   let expiresAt = mailbox.expires_at;
-  if (ttlHours > 0 || ttlMinutes > 0) {
-    const ttlMs = ttlHours > 0 ? ttlHours * 3600 * 1000 : Math.max(1, ttlMinutes) * 60 * 1000;
-    expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  if (ttl.hasTtl) {
+    expiresAt = new Date(Date.now() + ttl.ttlMs).toISOString();
   }
   // 旧值全空(历史脏数据)兜底:刷新时强制给个永不过期,保证约束至少一条
   if (!expiresAt && maxMessages <= 0) expiresAt = null; // 永不过期 + 无限收信也合法(二选一由 expires_at 承担)
@@ -935,7 +960,9 @@ export default {
 
       return await apiResponse(env, null, false, 'not_found', 404);
     } catch (e) {
-      return json({ success: false, error: String(e?.message || e), stack: String(e?.stack || '') }, 500);
+      // 内部错误只进日志,响应信封不泄露 stack/原始异常文本。
+      console.log('api.internal_error', String(e?.stack || e?.message || e));
+      return json({ success: false, data: null, error: 'internal_error' }, 500);
     }
   }
 };
