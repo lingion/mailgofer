@@ -21,9 +21,8 @@ class D1 {
   raw() { return this.db; }
 }
 
-// schema 与既有本地 D1 一致: INTEGER PRIMARY KEY AUTOINCREMENT(任务给定)
-const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
-  .replace('id TEXT PRIMARY KEY,', 'id INTEGER PRIMARY KEY AUTOINCREMENT,');
+// schema.sql 已修正为 INTEGER PRIMARY KEY AUTOINCREMENT,直接用原文,不再做替换
+const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 
 const dir = mkdtempSync(join(tmpdir(), 'mgf-test-'));
 const db = new D1(join(dir, 'test.db'));

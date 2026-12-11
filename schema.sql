@@ -1,5 +1,7 @@
 CREATE TABLE IF NOT EXISTS mailboxes (
-  id TEXT PRIMARY KEY,
+  -- INTEGER 自增主键: INSERT 不提供 id,由 SQLite 分配;
+  -- 代码依赖 meta.last_row_id 与整型 id(客户端 get_cf_email_detail(int))。
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   address TEXT NOT NULL UNIQUE,
   token TEXT NOT NULL UNIQUE,
   label TEXT,
@@ -10,7 +12,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   mailbox_id TEXT NOT NULL,
   external_id TEXT,
   from_addr TEXT,
@@ -27,6 +29,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_mailbox_id ON messages(mailbox_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received_at ON messages(received_at);
 
 CREATE TABLE IF NOT EXISTS sent_messages (
+  -- 此表 INSERT 显式提供字符串 id(sent_xxx),保持 TEXT 主键。
   id TEXT PRIMARY KEY,
   from_address TEXT NOT NULL,
   to_address TEXT NOT NULL,
