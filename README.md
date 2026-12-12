@@ -171,22 +171,28 @@ All endpoints require authentication via one of:
 - `x-api-key: <API_TOKEN>`
 - `?api_key=<API_TOKEN>`
 
-Two exceptions: `GET /health` (plain-text `OK`, no auth) and `POST /api/inbound` (currently hit before the auth check — see its row below).
+Two exceptions: `GET /health` (plain-text `OK`, no auth) and `GET /` / `/index.html` (the static send page — it contains no data or credentials; the actual gate is `/api/send`, and the page asks for your API token in a password input).
+
+`POST /api/inbound` additionally accepts a **mailbox token** (the `token` returned at mailbox creation) in any of the three channels — but only when the payload's `to` matches that mailbox's own address. A mailbox token cannot write to other addresses and cannot access any management endpoint. Anonymous inbound writes are rejected with 401.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Health check. Returns plain text `OK` (content-type text/plain, not JSON), no auth |
+| GET | `/` or `/index.html` | Static send page (HTML), no auth; asks for your API token in a password input |
 | POST | `/api/generate-email` | Create a new mailbox record. Same handler as `POST /api/mailboxes` |
 | POST | `/api/send` | Send via Resend (requires `RESEND_API_KEY`, 500 if unset; `from` domain must equal `ROOT_MAIL_DOMAIN` or a subdomain, else 400 `from_domain_not_allowed`) |
 | GET | `/api/mailboxes` | List all mailboxes |
+| GET | `/api/mailboxes/:id` | Fetch one mailbox by numeric id or full address (404 `mailbox_not_found` if absent) |
+| DELETE | `/api/mailboxes/:id` | Delete a mailbox and purge all its messages |
 | GET | `/api/mailboxes/:id/messages` | List messages in a mailbox |
 | GET | `/api/mailboxes/:id/messages/:msg_id` | Fetch a single message |
+| POST | `/api/mailboxes/:id/refresh` | Purge all messages, reactivate, re-arm TTL (omitted constraints keep old values) |
 | GET | `/api/emails?email=...` | List messages for an address |
 | GET | `/api/email/:id` | Fetch a single message by id |
 | DELETE | `/api/email/:id` | Delete a single message |
 | DELETE | `/api/emails/clear?email=...` | Clear all mail for an address |
 | GET | `/api/stats` | Counts of mailboxes and messages |
-| POST | `/api/inbound` | Webhook — deposit a message into D1. Note: currently matched before the auth check (an unauthenticated request can write to any address and auto-create the mailbox). Do not expose the worker URL publicly |
+| POST | `/api/inbound` | Webhook — deposit a message into D1. Requires `API_TOKEN` or the target mailbox's own token (see auth note above); anonymous writes get 401 |
 
 ### POST /api/inbound
 
@@ -214,7 +220,7 @@ Request fields (only `to` is required):
 | `html` | `html_body` | HTML body. |
 | `id` | `external_id` | Optional external message id for correlation. |
 
-If `to` does not match an existing mailbox in D1, the worker creates one. The webhook therefore accepts messages into any address, registered or not.
+If `to` does not match an existing mailbox in D1, the worker creates one (defaults: 10-minute TTL, 5-message cap). This auto-create path requires the admin `API_TOKEN`; a mailbox token only works for an address that already exists.
 
 ### POST /api/generate-email
 
@@ -232,9 +238,13 @@ curl -X POST https://<your-worker>.<your-subdomain>.workers.dev/api/generate-ema
 | `subdomain` | Optional. Generates `subdomain.<root domain>`. |
 | `domain` / `email_domain` | Optional. Must be the root domain or its subdomain; otherwise 400 `domain_not_allowed`. |
 | `label` | Optional free-form tag. |
-| `ttl_hours` | Optional mailbox lifetime in hours. Takes priority when > 0. |
-| `ttl_minutes` | Optional lifetime in minutes; used when `ttl_hours` is not given. Defaults to 5, minimum 1. |
-| `max_messages` | Optional message cap, default 5. When reached the mailbox is auto-cleared and deactivated. |
+| `ttl_hours` | Mailbox lifetime in hours. Takes priority over `ttl_minutes`. Must be a finite positive number; total TTL capped at 100 years, otherwise 400 `invalid_ttl`. |
+| `ttl_minutes` | Lifetime in minutes; used when `ttl_hours` is not given. Same validation as `ttl_hours`. |
+| `max_messages` | Message cap. When reached the mailbox is auto-cleared and deactivated. `<= 0` or omitted means unlimited (never auto-cleared). |
+
+**Constraint rule**: at least one of `ttl_hours` / `ttl_minutes` / `max_messages` must be > 0, otherwise 400 `constraint_required`. There are no implicit defaults. With TTL only, the mailbox never auto-clears on message count; with `max_messages` only, it never expires.
+
+**Same-address re-create**: if an active mailbox with the same address exists, this request's constraints are authoritative — `expires_at` and `max_messages` are rewritten from this request (missing TTL → never expires, missing cap → unlimited), `created_at` is reset to now, and the token and existing messages are preserved. An expired or inactive mailbox is purged and recreated fresh (201).
 
 Both `POST /api/generate-email` and `POST /api/mailboxes` hit the same handler and return the same shape: `{ success, data: { id, mailbox_id, email, address, domain, subdomain, token, label, created_at, expires_at, active, max_messages }, usage }`.
 
@@ -326,7 +336,7 @@ curl -X POST https://send.<your-domain>/api/send \
   }'
 ```
 
-`from` must reference a mailbox that exists in D1. The domain must have a valid SPF/DKIM record for deliverability.
+`from` only needs to be under the allowed root domain (or its subdomains); it does not have to be a registered mailbox — omit it and a temporary address is generated. The domain must have a valid SPF/DKIM record for deliverability.
 
 ---
 

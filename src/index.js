@@ -50,7 +50,10 @@ async function extractMimeBodies(rawEmail) {
       const boundary = '--' + boundaryMatch[1];
       const parts = body.split(boundary);
       for (const part of parts) {
-        if (part.includes('--')) continue; // closing marker
+        // 闭合段判定: 定界符后紧跟 "--"(即 --boundary-- 的尾段)。
+        // 旧实现 part.includes('--') 会误杀任何正文含 "--" 的部分
+        // (RFC 3676 签名分隔符 "-- " 极常见),导致整段正文丢失。
+        if (/^--/.test(part.replace(/^\r?\n/, ''))) continue;
         const psep = part.includes('\r\n\r\n') ? '\r\n\r\n' : '\n\n';
         const pIdx = part.indexOf(psep);
         if (pIdx < 0) continue;
@@ -202,6 +205,9 @@ textarea { resize: vertical; min-height: 120px; font-family: inherit; }
 </div>
 <div class="container">
   <div class="card">
+    <label>API Token(仅存于本页面内存,随请求头发送)</label>
+    <input type="password" id="apiKey" placeholder="你的 API_TOKEN" autocomplete="off">
+
     <label>收件人</label>
     <input type="email" id="to" placeholder="someone@example.com" required>
 
@@ -238,11 +244,12 @@ async function doSend() {
   const body = document.getElementById('body').value.trim();
   const fromPrefix = document.getElementById('fromPrefix').value.trim();
   const fromDomain = document.getElementById('fromDomain').value.trim();
+  const apiKey = document.getElementById('apiKey').value.trim();
 
-  if (!to || !subject || !body) {
+  if (!apiKey || !to || !subject || !body) {
     resultDiv.className = 'result error';
     resultDiv.style.display = 'block';
-    resultDiv.innerHTML = '请填写收件人、主题和正文';
+    resultDiv.innerHTML = '请填写 API Token、收件人、主题和正文';
     return;
   }
 
@@ -260,7 +267,7 @@ async function doSend() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-api-key': '<YOUR_API_TOKEN_HERE>'
+        'x-api-key': apiKey
       },
       body: JSON.stringify(payload)
     });
@@ -323,6 +330,33 @@ function auth(req, env) {
   );
 }
 
+// 提取请求携带的候选凭据(去掉 Bearer 前缀),空值剔除。
+function presentedTokens(req) {
+  const url = new URL(req.url);
+  return [
+    req.headers.get('authorization') || '',
+    req.headers.get('x-api-key') || '',
+    url.searchParams.get('api_key') || ''
+  ]
+    .map((v) => (v.startsWith('Bearer ') ? v.slice(7) : v))
+    .filter(Boolean);
+}
+
+// /api/inbound 鉴权: 管理 API_TOKEN 全通;邮箱 token 只允许写入自己的地址。
+// 邮箱 token 不参与任何管理端点(auth() 仍只认 API_TOKEN),两级凭据严格隔离。
+async function inboundAuth(req, payload, env) {
+  const envToken = String(env.API_TOKEN || '');
+  if (!envToken) return false;
+  const presented = presentedTokens(req);
+  if (presented.includes(envToken)) return true;
+
+  const toAddr = pickRecipient(payload.to || payload.to_addr || payload.recipient);
+  if (!toAddr) return false;
+  const mailbox = await getMailboxByAddress(toAddr, env);
+  if (!mailbox?.token) return false;
+  return presented.includes(String(mailbox.token));
+}
+
 function isValidMailboxName(name) {
   return /^[a-z0-9_-]{6,40}$/.test(name || '');
 }
@@ -351,12 +385,18 @@ function normalizeMessage(row) {
 }
 
 async function getUsage(env) {
+  // 当日计数用 received_at >= 今日 UTC 零点的范围扫描:
+  // received_at 全部为 toISOString() 的 UTC ISO 串,字典序即时间序,
+  // 可走 idx_messages_received_at;旧 date(received_at)=date('now')
+  // 对每行调用函数,弃用索引全表扫,且每个 API 响应(含 401)都要付一次。
+  const todayStart = new Date();
+  todayStart.setUTCHours(0, 0, 0, 0);
   const row = await env.DB.prepare(`
     SELECT
       (SELECT COUNT(*) FROM messages) AS total_messages,
-      (SELECT COUNT(*) FROM messages WHERE date(received_at) = date('now')) AS used_today,
+      (SELECT COUNT(*) FROM messages WHERE received_at >= ?) AS used_today,
       (SELECT COUNT(*) FROM mailboxes WHERE active = 1) AS active_mailboxes
-  `).first();
+  `).bind(todayStart.toISOString()).first();
 
   const usedToday = Number(row?.used_today || 0);
   return {
@@ -519,8 +559,33 @@ async function deleteMailbox(identifier, env) {
   return apiResponse(env, { deleted: true, mailbox: decorateMailbox(mailbox) });
 }
 
+// TTL 上限 100 年: 防 Number 溢出使 Date 超界(toISOString RangeError → 500)。
+const MAX_TTL_MS = 100 * 365 * 24 * 3600 * 1000;
+
+// ttl_hours 优先、其次 ttl_minutes;返回 {hasTtl, ttlMs} 或抛 invalid_ttl。
+// 提供了 ttl 字段但不是有限正数(如 'abc'/NaN/Infinity)→ invalid_ttl,不再静默当 0。
+function resolveTtl(body) {
+  const hasHoursField = body.ttl_hours !== undefined && body.ttl_hours !== null && body.ttl_hours !== '';
+  const hasMinutesField = body.ttl_minutes !== undefined && body.ttl_minutes !== null && body.ttl_minutes !== '';
+  if (!hasHoursField && !hasMinutesField) return { hasTtl: false, ttlMs: 0 };
+  const hours = hasHoursField ? Number(body.ttl_hours) : 0;
+  const minutes = hasMinutesField ? Number(body.ttl_minutes) : 0;
+  if (hasHoursField && (!Number.isFinite(hours) || hours <= 0)) throw new Error('invalid_ttl');
+  if (hasMinutesField && (!Number.isFinite(minutes) || minutes <= 0)) throw new Error('invalid_ttl');
+  const ttlMs = hours > 0 ? hours * 3600 * 1000 : minutes * 60 * 1000;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) throw new Error('invalid_ttl');
+  return { hasTtl: true, ttlMs };
+}
+
 async function createMailbox(req, env) {
-  const body = await req.json().catch(() => ({}));
+  const rawText = await req.text();
+  let body = {};
+  if (rawText.trim()) {
+    try { body = JSON.parse(rawText); } catch { return apiResponse(env, null, false, 'invalid_json', 400); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return apiResponse(env, null, false, 'invalid_json', 400);
+    }
+  }
   const label = body.label || null;
 
   let built;
@@ -543,17 +608,16 @@ async function createMailbox(req, env) {
   const { mailboxName, address, domain, subdomain } = built;
   // 约束语义: ttl(小时优先)与 max_messages 二选一,都缺省 → 400 constraint_required。
   // ttl<=0/缺省 → expires_at=null(永不过期);max_messages<=0/缺省 → 0(无限收信,收满不清空)。
-  const ttlMinutes = Number(body.ttl_minutes || 0);
-  const ttlHours = Number(body.ttl_hours || 0);
-  const hasTtl = ttlHours > 0 || ttlMinutes > 0;
+  let ttl;
+  try { ttl = resolveTtl(body); } catch {
+    return apiResponse(env, { rule: 'ttl 须为有限正数且不超过 100 年' }, false, 'invalid_ttl', 400);
+  }
+  const hasTtl = ttl.hasTtl;
   const hasMax = Number(body.max_messages || 0) > 0;
   if (!hasTtl && !hasMax) {
     return apiResponse(env, { rule: 'ttl_hours / ttl_minutes / max_messages 至少一项 > 0' }, false, 'constraint_required', 400);
   }
-  const effectiveTtlMs = ttlHours > 0
-    ? ttlHours * 3600 * 1000
-    : Math.max(1, ttlMinutes) * 60 * 1000;
-  const expiresAt = hasTtl ? new Date(Date.now() + effectiveTtlMs).toISOString() : null;
+  const expiresAt = hasTtl ? new Date(Date.now() + ttl.ttlMs).toISOString() : null;
   const maxMessages = hasMax ? Number(body.max_messages) : 0;
 
   const existing = await getMailboxByAddress(address, env);
@@ -595,9 +659,16 @@ async function createMailbox(req, env) {
 
   const token = randomToken(40);
   const createdAt = new Date().toISOString();
-  await env.DB.prepare(
-    'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?)'
+  // 并发同名创建: 双方都查到 existing 为空再双 INSERT,后者撞 UNIQUE(address) → 500。
+  // DO NOTHING 让位后按"本次请求约束权威"重写赢者建的行,语义与活跃同名重建一致。
+  const inserted = await env.DB.prepare(
+    'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(address) DO NOTHING'
   ).bind(address, token, label || null, createdAt, expiresAt || null, maxMessages).run();
+  if (Number(inserted?.meta?.changes || 0) === 0) {
+    await env.DB.prepare(
+      'UPDATE mailboxes SET expires_at = ?, max_messages = ?, created_at = ?, active = 1 WHERE address = ?'
+    ).bind(expiresAt, maxMessages, createdAt, address).run();
+  }
 
   const mailbox = await env.DB.prepare(
     'SELECT id, address, token, label, created_at, expires_at, active, max_messages FROM mailboxes WHERE address = ? LIMIT 1'
@@ -657,14 +728,15 @@ async function refreshMailbox(req, identifier, env) {
   if (!mailbox) return apiResponse(env, null, false, 'mailbox_not_found', 404);
 
   const body = await req.json().catch(() => ({}));
-  const ttlHours = Number(body.ttl_hours || 0);
-  const ttlMinutes = Number(body.ttl_minutes || 0);
+  let ttl;
+  try { ttl = resolveTtl(body); } catch {
+    return apiResponse(env, { rule: 'ttl 须为有限正数且不超过 100 年' }, false, 'invalid_ttl', 400);
+  }
   // 缺省沿用旧值: max_messages 未传/<=0 → 保留 mailbox 现值,不落 0
   const maxMessages = Number(body.max_messages || 0) > 0 ? Number(body.max_messages) : Number(mailbox.max_messages || 0);
   let expiresAt = mailbox.expires_at;
-  if (ttlHours > 0 || ttlMinutes > 0) {
-    const ttlMs = ttlHours > 0 ? ttlHours * 3600 * 1000 : Math.max(1, ttlMinutes) * 60 * 1000;
-    expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  if (ttl.hasTtl) {
+    expiresAt = new Date(Date.now() + ttl.ttlMs).toISOString();
   }
   // 旧值全空(历史脏数据)兜底:刷新时强制给个永不过期,保证约束至少一条
   if (!expiresAt && maxMessages <= 0) expiresAt = null; // 永不过期 + 无限收信也合法(二选一由 expires_at 承担)
@@ -754,8 +826,11 @@ async function saveInboundMessage({ mailbox, externalId, fromAddr, toAddr, subje
 async function ensureMailbox(toAddr, env) {
   let mailbox = await getMailboxByAddress(toAddr, env);
   if (!mailbox) {
+    // 并发入站同一新地址时,先查后插会双双 miss 再双 INSERT,
+    // 后者撞 UNIQUE(address) → 500。ON CONFLICT DO NOTHING 使输者
+    // 静默让位,随后回读拿到赢者建的行,两封信都正常入库。
     await env.DB.prepare(
-      'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?)' 
+      'INSERT INTO mailboxes (address, token, label, created_at, expires_at, active, max_messages) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(address) DO NOTHING'
     ).bind(toAddr, randomToken(40), null, new Date().toISOString(), new Date(Date.now() + 10 * 60 * 1000).toISOString(), 5).run();
     mailbox = await getMailboxByAddress(toAddr, env);
   }
@@ -809,6 +884,9 @@ async function inbound(req, env) {
   if (!body) return apiResponse(env, null, false, 'invalid_json', 400);
 
   const payload = (body && typeof body.data === 'object' && body.data) ? body.data : body;
+  if (!(await inboundAuth(req, payload, env))) {
+    return apiResponse(env, null, false, 'unauthorized', 401);
+  }
   const result = await handleInboundPayload(payload, JSON.stringify(body), env);
   if (!result.ok) return apiResponse(env, null, false, result.error, result.status);
   return apiResponse(env, result.data);
@@ -866,6 +944,9 @@ export default {
       const path = url.pathname;
 
       if (path === '/health') return new Response('OK');
+      // 静态发件页免鉴权: 页面本身不含任何数据与凭据,真正的闸门在 /api/send。
+      // 此前页面在 auth 之后,浏览器直接打开永远 401,前端形同虚设。
+      if (req.method === 'GET' && (path === '/' || path === '/index.html')) return renderSendPage(env);
       if (req.method === 'POST' && path === '/api/inbound') return await inbound(req, env);
       if (!auth(req, env)) return await apiResponse(env, null, false, 'unauthorized', 401);
 
@@ -881,6 +962,13 @@ export default {
       const mailboxMsgMatch = path.match(/^\/api\/mailboxes\/([^/]+)\/messages\/([^/]+)$/);
       if (req.method === 'GET' && mailboxMsgMatch) return await getMessageByMailbox(mailboxMsgMatch[1], mailboxMsgMatch[2], env);
 
+      // 单箱详情/删除: 处理函数早已实现,此前一直未挂路由(永远 404 not_found)。
+      const mailboxMatch = path.match(/^\/api\/mailboxes\/([^/]+)$/);
+      if (mailboxMatch) {
+        if (req.method === 'GET') return await getMailbox(mailboxMatch[1], env);
+        if (req.method === 'DELETE') return await deleteMailbox(mailboxMatch[1], env);
+      }
+
       if (req.method === 'GET' && path === '/api/emails') return await listEmailsByAddress(req, env);
       if (req.method === 'DELETE' && path === '/api/emails/clear') return await clearEmailsByAddress(req, env);
 
@@ -893,12 +981,11 @@ export default {
       if (req.method === 'GET' && (path === '/api/stats' || path.startsWith('/api/statistics'))) return await getStats(env);
       if (req.method === 'POST' && path === '/api/send') return await handleSend(req, env);
 
-      // Frontend
-      if (path === '/' || path === '/index.html') return renderSendPage(env);
-
       return await apiResponse(env, null, false, 'not_found', 404);
     } catch (e) {
-      return json({ success: false, error: String(e?.message || e), stack: String(e?.stack || '') }, 500);
+      // 内部错误只进日志,响应信封不泄露 stack/原始异常文本。
+      console.log('api.internal_error', String(e?.stack || e?.message || e));
+      return json({ success: false, data: null, error: 'internal_error' }, 500);
     }
   }
 };
